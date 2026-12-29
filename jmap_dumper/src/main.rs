@@ -1,13 +1,13 @@
 use anyhow::{Result, bail};
 use clap::{ArgGroup, Parser};
 use jmap::Jmap;
-use jmap_dumper::{DumpOptions, Input, into_header, structs::Structs};
-use std::io::Cursor;
+use jmap_dumper::{ConfigOverrides, DumpOptions, Input, diag, into_header, structs::Structs};
+use std::io::{Cursor, Write};
 use std::{collections::BTreeMap, fs::File, io::BufWriter, path::PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None,
-        group = ArgGroup::new("input").args(&["pid", "minidump", "jmap"]).required(true))]
+        group = ArgGroup::new("input").args(&["pid", "minidump", "jmap", "macho_core"]).required(true))]
 struct Cli {
     /// Dump from process ID
     #[arg(long, short, group = "input")]
@@ -21,6 +21,60 @@ struct Cli {
     #[arg(long, short, group = "input")]
     jmap: Option<PathBuf>,
 
+    /// Dump from a macOS Mach-O core dump
+    #[arg(long, group = "input", value_name = "PATH")]
+    macho_core: Option<PathBuf>,
+
+    /// FNamePool address
+    #[arg(long, value_parser = parse_hex_u64, value_name = "HEX")]
+    fname_pool: Option<u64>,
+
+    /// GUObjectArray address
+    #[arg(long, value_parser = parse_hex_u64, value_name = "HEX")]
+    guobject_array: Option<u64>,
+
+    /// UE engine version, e.g. 5.4
+    #[arg(long, value_parser = parse_engine_version, value_name = "MAJOR.MINOR")]
+    engine_version: Option<(u16, u16)>,
+
+    /// Main image load address
+    #[arg(long, value_parser = parse_hex_u64, value_name = "HEX")]
+    image_base: Option<u64>,
+
+    /// Resolve --fname-pool/--guobject-array as RVA offsets from this module's
+    /// load address (minidump input only). Matches on the module basename, e.g.
+    /// libUnreal.so. Also defaults --image-base to the module base.
+    #[arg(long, value_name = "NAME")]
+    module: Option<String>,
+
+    /// Build changelist string
+    #[arg(long)]
+    build_changelist: Option<String>,
+
+    /// Build has case preserving FNames
+    #[arg(long)]
+    case_preserving: bool,
+
+    /// Build packs FUObjectItem
+    #[arg(long)]
+    pack_fuobject_item: bool,
+
+    /// Editor build: sets UE_EDITOR, WITH_EDITOR and WITH_EDITORONLY_DATA
+    #[arg(long)]
+    editor: bool,
+
+    /// Build has stats enabled (STATS): any non-shipping/test target, editor or not
+    #[arg(long)]
+    stats: bool,
+
+    /// Build has FUObjectItem Flags+RefCount
+    #[arg(long)]
+    fuobject_flags_refcount: bool,
+
+    /// Target triple for struct layout, e.g. aarch64-linux-android (defaults to x86_64-pc-windows-msvc)
+    #[arg(long, value_parser = jmap_dumper::structs::parse_target_triplet, value_name = "TRIPLE")]
+    target: Option<jmap_dumper::structs::TargetTriplet>,
+
     /// Struct layout info .json (from pdb_dumper)
     #[arg(long, short)]
     struct_info: Option<PathBuf>,
@@ -33,27 +87,75 @@ struct Cli {
     #[arg(long)]
     names: bool,
 
-    /// Output dump .jmap path
+    /// Verbosity
+    #[arg(long, short = 'v', action = clap::ArgAction::Count, conflicts_with = "quiet")]
+    verbose: u8,
+
+    /// Suppress warnings and the summary line; only errors are printed
+    #[arg(long, short = 'q')]
+    quiet: bool,
+
+    /// Skip vtables
+    #[arg(long)]
+    skip_vtables: bool,
+
+    /// Skip objects
+    #[arg(long)]
+    skip_objects: bool,
+
+    /// Output format (default: inferred from the output file extension, else jmap)
+    #[arg(long, value_enum)]
+    format: Option<OutputFormat>,
+
+    /// Output dump path (.jmap, .jmap.gz, .usmap, .h/.hpp), or `-` for stdout
     #[arg(index = 1)]
     output: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum OutputFormat {
+    Jmap,
+    JmapGz,
+    Usmap,
+    Header,
+}
+
+fn parse_hex_u64(s: &str) -> Result<u64, String> {
+    let trimmed = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    u64::from_str_radix(trimmed, 16).map_err(|e| format!("invalid hex u64 {s:?}: {e}"))
+}
+
+fn parse_engine_version(s: &str) -> Result<(u16, u16), String> {
+    let (maj, min) = s
+        .split_once('.')
+        .ok_or_else(|| format!("expected MAJOR.MINOR, got {s:?}"))?;
+    let maj: u16 = maj.parse().map_err(|e| format!("major: {e}"))?;
+    let min: u16 = min.parse().map_err(|e| format!("minor: {e}"))?;
+    Ok((maj, min))
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    enum OutputType {
-        Jmap,
-        JmapGz,
-        Usmap,
-        Header,
-    }
+    diag::set_verbosity(match (cli.quiet, cli.verbose) {
+        (true, _) => diag::Verbosity::Quiet,
+        (_, 0) => diag::Verbosity::Normal,
+        (_, 1) => diag::Verbosity::Verbose,
+        _ => diag::Verbosity::Trace,
+    });
 
-    let output_type = match cli.output.file_name().and_then(|e| e.to_str()) {
-        Some(n) if n.ends_with(".jmap") => OutputType::Jmap,
-        Some(n) if n.ends_with(".jmap.gz") => OutputType::JmapGz,
-        Some(n) if n.ends_with(".usmap") => OutputType::Usmap,
-        Some(n) if n.ends_with(".h") || n.ends_with(".hpp") => OutputType::Header,
-        _ => bail!("Error: Expected .jmap, .jmap.gz, .usmap, or .hpp output type"),
+    let to_stdout = cli.output.as_os_str() == "-";
+
+    let format = match (cli.format, cli.output.file_name().and_then(|e| e.to_str())) {
+        (Some(format), _) => format,
+        (None, Some(n)) if n.ends_with(".jmap.gz") => OutputFormat::JmapGz,
+        (None, Some(n)) if n.ends_with(".jmap") => OutputFormat::Jmap,
+        (None, Some(n)) if n.ends_with(".usmap") => OutputFormat::Usmap,
+        (None, Some(n)) if n.ends_with(".h") || n.ends_with(".hpp") => OutputFormat::Header,
+        _ => OutputFormat::Jmap,
     };
 
     let struct_info: Option<Structs> = if let Some(path) = cli.struct_info {
@@ -65,6 +167,29 @@ fn main() -> Result<()> {
     let options = DumpOptions {
         all: cli.all,
         names: cli.names,
+        skip_vtables: cli.skip_vtables,
+        skip_objects: cli.skip_objects,
+    };
+
+    let overrides = ConfigOverrides {
+        guobject_array: cli.guobject_array,
+        fname_pool: cli.fname_pool,
+        engine_version: cli.engine_version,
+        image_base: cli.image_base,
+        build_change_list: cli.build_changelist.clone(),
+        build_config: jmap_dumper::structs::BuildConfig {
+            case_preserving: cli.case_preserving,
+            pack_fuobject_item: cli.pack_fuobject_item,
+            stats: cli.stats,
+            fuobject_flags_refcount: cli.fuobject_flags_refcount,
+            ..if cli.editor {
+                jmap_dumper::structs::BuildConfig::editor()
+            } else {
+                Default::default()
+            }
+        },
+        target_triplet: cli.target,
+        module: cli.module.clone(),
     };
 
     let reflection_data: Jmap = if let Some(path) = cli.jmap {
@@ -79,39 +204,71 @@ fn main() -> Result<()> {
             bail!("Error: Expected .jmap or .jmap.gz file as input");
         }
     } else if let Some(pid) = cli.pid {
-        jmap_dumper::dump(Input::Process(pid), struct_info, options)?
+        jmap_dumper::dump(Input::Process(pid), overrides, struct_info, options)?
     } else if let Some(path) = cli.minidump {
-        jmap_dumper::dump(Input::Dump(path), struct_info, options)?
+        jmap_dumper::dump(Input::Dump(path), overrides, struct_info, options)?
+    } else if let Some(path) = cli.macho_core {
+        jmap_dumper::dump(Input::MachoCore(path), overrides, struct_info, options)?
     } else {
         unreachable!();
     };
 
-    match output_type {
-        OutputType::Jmap => {
-            let mut file = BufWriter::new(File::create(&cli.output)?);
-            serde_json::to_writer_pretty(&mut file, &reflection_data)?;
+    let stdout = std::io::stdout();
+    let mut out: BufWriter<Box<dyn Write>> = BufWriter::new(if to_stdout {
+        Box::new(stdout.lock())
+    } else {
+        Box::new(File::create(&cli.output)?)
+    });
+
+    match format {
+        OutputFormat::Jmap => {
+            serde_json::to_writer_pretty(&mut out, &reflection_data)?;
         }
-        OutputType::JmapGz => {
-            let mut file = BufWriter::new(File::create(&cli.output)?);
-            let mut e = flate2::write::GzEncoder::new(&mut file, flate2::Compression::default());
+        OutputFormat::JmapGz => {
+            let mut e = flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
             serde_json::to_writer_pretty(&mut e, &reflection_data)?;
             e.finish()?;
         }
-        OutputType::Usmap => {
-            let usmap = into_usmap(&reflection_data);
-            usmap.write(&mut std::io::BufWriter::new(std::fs::File::create(
-                &cli.output,
-            )?))?;
+        OutputFormat::Usmap => {
+            into_usmap(&reflection_data).write(&mut out)?;
         }
-        OutputType::Header => {
-            let header = into_header(&reflection_data);
-            std::fs::write(&cli.output, header)?;
+        OutputFormat::Header => {
+            out.write_all(into_header(&reflection_data).as_bytes())?;
+        }
+    }
+    out.flush()?;
+
+    if !cli.quiet {
+        // keep the data stream on stdout clean when that's where the dump went
+        let summary = summary(&reflection_data);
+        if to_stdout {
+            eprintln!("{summary}");
+        } else {
+            println!("{summary}");
         }
     }
 
-    println!("Success! Output written to {}", cli.output.display());
-
     Ok(())
+}
+
+fn summary(jmap: &Jmap) -> String {
+    let mut parts = vec![];
+    if let Some(meta) = &jmap.metadata {
+        parts.push(format!(
+            "UE {}.{}",
+            meta.engine_version.major, meta.engine_version.minor
+        ));
+        if let Some(cl) = &meta.build_change_list {
+            parts.push(cl.clone());
+        }
+    }
+    parts.push(format!("{} objects", jmap.objects.len()));
+    parts.push(format!("{} vtables", jmap.vtables.len()));
+    let warnings = diag::warning_count();
+    if warnings > 0 {
+        parts.push(format!("{warnings} warnings"));
+    }
+    parts.join(" ")
 }
 
 fn obj_name(path: &str) -> &str {

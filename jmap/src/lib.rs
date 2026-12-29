@@ -27,9 +27,19 @@ mod base64_serde {
 
 /// A pointer/address wrapper that serializes as a hex string and can deserialize from
 /// hex strings, decimal numbers, or decimal strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable)]
 #[repr(transparent)]
 pub struct Address(pub u64);
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "0x{:x}", self.0)
+    }
+}
+impl std::fmt::Debug for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Address({self})")
+    }
+}
 
 impl From<u64> for Address {
     fn from(addr: u64) -> Self {
@@ -479,6 +489,8 @@ pub struct Class {
     pub class_default_object: Option<String>,
     /// VTable ptr of any instance of this UClass if found
     pub instance_vtable: Option<Address>,
+    #[serde(default)]
+    pub interfaces: Vec<ImplementedInterface>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Function {
@@ -555,6 +567,13 @@ impl ObjectType {
             ObjectType::Function(_) => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImplementedInterface {
+    pub class: Option<String>,
+    pub pointer_offset: i32,
+    pub implemented_by_k2: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -657,6 +676,33 @@ pub enum PropertyType {
     #[serde(rename = "AnsiStrProperty")]
     AnsiStr,
 }
+mod map_as_pairs {
+    use super::PropertyValue;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<PropertyValue, PropertyValue>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let pairs: Vec<(&PropertyValue, &PropertyValue)> = map.iter().collect();
+        pairs.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<PropertyValue, PropertyValue>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let pairs: Vec<(PropertyValue, PropertyValue)> = Vec::deserialize(deserializer)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(untagged)]
 pub enum PropertyValue {
@@ -670,6 +716,7 @@ pub enum PropertyValue {
     Bool(bool),
     Array(Vec<PropertyValue>),
     Enum(EnumPropertyValue),
+    #[serde(with = "map_as_pairs")]
     Map(BTreeMap<PropertyValue, PropertyValue>),
     Set(BTreeSet<PropertyValue>),
     Float(OrderedFloat<f32>),

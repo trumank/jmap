@@ -1,22 +1,29 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::mem::Mem;
+use crate::mem::Ctx;
 use anyhow::Result;
+use futures_util::StreamExt;
 use jmap::{Address, ObjectType};
 
-pub fn analyze_vtables<M: Mem>(
-    mem: &M,
+pub async fn analyze_vtables(
+    mem: &Ctx,
     objects: &mut BTreeMap<String, ObjectType>,
 ) -> BTreeMap<Address, Vec<Address>> {
     let mut class_vtables: HashMap<String, Address> = HashMap::new();
     let mut grouped: BTreeMap<Address, HashSet<&str>> = Default::default();
-    for obj in objects.values() {
+    for (path, obj) in &mut *objects {
         let object = obj.get_object();
         let vtable = object.vtable;
-        let class = object.class.as_str();
-        class_vtables
-            .insert(class.to_string(), vtable)
-            .inspect(|existing| assert_eq!(*existing, vtable, "found conflicting vtable"));
+        let class = &object.class;
+        if let Some(existing) = class_vtables.get(class) {
+            if *existing != vtable {
+                crate::warn!(
+                    "conflicting vtable for Class={class:?} Object={path:?}: existing {existing}, new {vtable}"
+                );
+            }
+        } else {
+            class_vtables.insert(class.to_string(), vtable);
+        }
         grouped.entry(vtable).or_default().insert(class);
     }
 
@@ -24,51 +31,50 @@ pub fn analyze_vtables<M: Mem>(
     //     println!("{i} {vtable:08x} {classes:?}");
     // }
 
-    fn read_ptr<M: Mem>(mem: &M, addr: u64) -> Result<u64> {
+    async fn read_ptr(mem: &Ctx, addr: u64) -> Result<u64> {
         let mut buf = [0; 8];
-        mem.read_buf(addr, &mut buf)?;
+        mem.read_buf(addr, &mut buf).await?;
         Ok(u64::from_le_bytes(buf))
     }
-    fn is_valid<M: Mem>(mem: &M, addr: u64) -> bool {
+    async fn is_valid(mem: &Ctx, addr: u64) -> bool {
         // TODO check for executable bit, not just valid memory
         let mut buf = [0; 1];
-        mem.read_buf(addr, &mut buf).is_ok()
+        mem.read_buf(addr, &mut buf).await.is_ok()
     }
 
     let mut vtables: BTreeMap<Address, Vec<Address>> = Default::default();
 
-    let mut vtable_iter = grouped.iter().peekable();
-    while let Some((vtable, _classes)) = vtable_iter.next() {
-        let next = vtable_iter.peek();
+    let entries: Vec<(Address, Option<Address>)> = {
+        let keys: Vec<Address> = grouped.keys().copied().collect();
+        (0..keys.len())
+            .map(|i| (keys[i], keys.get(i + 1).copied()))
+            .collect()
+    };
 
-        let mut addr = *vtable;
-        let mut funcs = vec![];
-
-        // println!("Searching {addr:08x}");
-
-        loop {
-            if next.is_some_and(|(ptr, _)| addr >= **ptr) {
-                // println!("BREAK NEXT n={}", funcs.len());
-                break;
-            }
-
-            if let Ok(ptr) = read_ptr(mem, addr.0) {
-                if is_valid(mem, ptr) {
-                    funcs.push(ptr.into());
-                } else {
-                    // println!("BREAK BAD FUNC PTR n={}", funcs.len());
+    let walks = futures_util::stream::iter(entries)
+        .map(|(vtable, bound)| async move {
+            let mut addr = vtable;
+            let mut funcs = vec![];
+            loop {
+                if bound.is_some_and(|ptr| addr >= ptr) {
                     break;
                 }
-            } else {
-                // println!("BREAK BAD READ n={}", funcs.len());
-                break;
+                // bad func ptr or unreadable: end of vtable (can't .await in a match guard, so check validity in the body)
+                let Ok(ptr) = read_ptr(mem, addr.0).await else {
+                    break;
+                };
+                if !is_valid(mem, ptr).await {
+                    break;
+                }
+                funcs.push(ptr.into());
+                addr.0 += 8;
             }
-            addr.0 += 8;
-        }
-        // println!("{classes:x?}");
-        // println!("{funcs:x?}");
-
-        assert!(vtables.insert(*vtable, funcs).is_none());
+            (vtable, funcs)
+        })
+        .buffer_unordered(crate::dump_concurrency());
+    let mut walks = std::pin::pin!(walks);
+    while let Some((vtable, funcs)) = walks.next().await {
+        assert!(vtables.insert(vtable, funcs).is_none());
     }
 
     // trim vtables as they must be bounded by size of child vtable
@@ -111,14 +117,16 @@ pub fn analyze_vtables<M: Mem>(
 
     // update UClass::instance_vtable
     for (class, vtable) in class_vtables {
-        match objects.get_mut(&class).unwrap() {
-            ObjectType::Class(class) => class.instance_vtable = Some(vtable),
-            _ => unreachable!(),
+        if let Some(ObjectType::Class(class)) = objects.get_mut(&class) {
+            class.instance_vtable = Some(vtable)
         }
     }
 
     // {
-    //     fn get_class<'a>(objects: &'a BTreeMap<String, ObjectType>, class: &str) -> &'a Class {
+    //     fn get_class<'a>(
+    //         objects: &'a BTreeMap<String, ObjectType>,
+    //         class: &str,
+    //     ) -> &'a jmap::Class {
     //         objects.get(class).unwrap().get_class().unwrap()
     //     }
     //     // let mut class = "/Script/FSD.EnemyTemperatureComponent";
@@ -127,8 +135,8 @@ pub fn analyze_vtables<M: Mem>(
     //     let mut class = "/Script/FSD.FSDGameMode";
     //     let vtable_ptr = get_class(objects, class).instance_vtable.unwrap();
     //     let vtable = vtables.get(&vtable_ptr).unwrap();
-    //     println!("vtable_ptr={vtable_ptr:08x}");
-    //     let mut funcs: Vec<(u64, &str)> = vtable.iter().map(|func| (*func, class)).collect();
+    //     println!("vtable_ptr={:08x}", vtable_ptr.0);
+    //     let mut funcs: Vec<(Address, &str)> = vtable.iter().map(|func| (*func, class)).collect();
 
     //     println!("hierarchy:");
     //     println!("{class}");
@@ -156,7 +164,7 @@ pub fn analyze_vtables<M: Mem>(
     //     }
 
     //     for (i, (func, class)) in funcs.iter().enumerate() {
-    //         println!("{i:>4} ptr={func:08x} owner={class}");
+    //         println!("{i:>4} ptr={:08x} owner={class}", func.0);
     //     }
     // }
 
