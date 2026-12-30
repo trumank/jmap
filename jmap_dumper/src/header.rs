@@ -39,11 +39,11 @@ fn get_class_functions<'a>(
         .children
         .iter()
         .filter_map(|child_path| {
-            if let Some(ObjectType::Function(func)) = objects.get(child_path) {
-                Some((child_path, func))
-            } else {
-                None
-            }
+            // Delegate functions are functions too (Issue #28 retypes them).
+            objects
+                .get(child_path)
+                .and_then(|obj| obj.get_function())
+                .map(|func| (child_path, func))
         })
         .collect()
 }
@@ -118,6 +118,7 @@ fn property_type_name(objects: &Objects, prop: &Property) -> String {
         }
         PropertyType::Utf8Str => "char*".into(),
         PropertyType::AnsiStr => "char*".into(),
+        PropertyType::VerseString => "Verse::FNativeString".into(),
     }
 }
 

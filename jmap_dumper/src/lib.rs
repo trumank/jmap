@@ -1,4 +1,7 @@
 pub mod containers;
+mod bitmask_inference;
+pub use bitmask_inference::infer_bitmasks;
+mod reflection_metadata;
 pub mod diag;
 mod header;
 pub mod mem;
@@ -17,9 +20,10 @@ use anyhow::{Context, Result, bail};
 use containers::{FName, FScriptMap, FScriptSet, FString};
 use futures_util::StreamExt;
 use jmap::{
-    BytePropertyValue, Class, EClassCastFlags, EObjectFlags, EngineVersion, Enum,
-    EnumPropertyValue, Function, ImplementedInterface, Jmap, Metadata, Object, ObjectType, Package,
-    Property, PropertyType, PropertyValue, ScriptStruct, Struct,
+    BytePropertyValue, Class, DelegateInfo, DelegateType, EClassCastFlags, EFunctionFlags,
+    EObjectFlags, EngineVersion, Enum, EnumPropertyValue, Function, ImplementedInterface, Jmap,
+    Metadata, Object, ObjectType, Package, Property, PropertyType, PropertyValue, ScriptStruct,
+    Struct,
 };
 use mem::{BlockCache, Ctx, MachoCoreMem, ProcessHandle, Ptr};
 use objects::FOptionalProperty;
@@ -800,11 +804,18 @@ async fn dump_inner(mem: Ctx, source_name: &str, options: DumpOptions) -> Result
                 ObjectType::ScriptStruct(obj) => &mut obj.r#struct.object,
                 ObjectType::Class(obj) => &mut obj.r#struct.object,
                 ObjectType::Function(obj) => &mut obj.r#struct.object,
+                ObjectType::Delegate(obj) => &mut obj.function.r#struct.object,
                 ObjectType::Object(obj) => obj,
             }
             .children = children;
         }
     }
+
+    let reflection_metadata = if options.skip_objects {
+        None
+    } else {
+        Some(reflection_metadata::capture(&mem, &mut objects).await)
+    };
 
     let vtables = if options.skip_vtables {
         BTreeMap::new()
@@ -819,7 +830,9 @@ async fn dump_inner(mem: Ctx, source_name: &str, options: DumpOptions) -> Result
     };
 
     Ok(Jmap {
+        bitmask_inference: None,
         metadata: Some(Metadata {
+            reflection_metadata,
             tool: "https://github.com/trumank/jmap".to_string(),
             timestamp: time::OffsetDateTime::now_utc().to_string(),
             source: source_name.to_string(),
@@ -856,11 +869,32 @@ pub async fn read_object_type(
     } else if !is_basic_object && f.contains(EClassCastFlags::CASTCLASS_UFunction) {
         let full_obj = obj.cast::<UFunction>();
         let function_flags = full_obj.function_flags().read().await?;
-        ObjectType::Function(Function {
+        let function = Function {
             r#struct: read_struct(&obj.cast()).await?,
             function_flags,
             func: (full_obj.func().read().await? as u64).into(),
-        })
+        };
+        // Issue #28: explicitly type UDelegateFunction/USparseDelegateFunction
+        // instead of forcing consumers to infer them from function_flags.
+        let is_delegate = f.contains(EClassCastFlags::CASTCLASS_UDelegateFunction)
+            || f.contains(EClassCastFlags::CASTCLASS_USparseDelegateFunction)
+            || function_flags.contains(EFunctionFlags::FUNC_Delegate)
+            || function_flags.contains(EFunctionFlags::FUNC_MulticastDelegate);
+        if is_delegate {
+            let delegate_type = if function_flags.contains(EFunctionFlags::FUNC_MulticastDelegate)
+                || f.contains(EClassCastFlags::CASTCLASS_USparseDelegateFunction)
+            {
+                DelegateType::Multicast
+            } else {
+                DelegateType::Single
+            };
+            ObjectType::Delegate(DelegateInfo {
+                function,
+                delegate_type,
+            })
+        } else {
+            ObjectType::Function(function)
+        }
     } else if !is_basic_object && f.contains(EClassCastFlags::CASTCLASS_UScriptStruct) {
         ObjectType::ScriptStruct(read_script_struct(&obj.cast()).await?)
     } else if !is_basic_object && f.contains(EClassCastFlags::CASTCLASS_UEnum) {
@@ -1048,6 +1082,8 @@ pub async fn read_prop_type(ptr: &Ptr<ZProperty>) -> Result<Property> {
                 .await?
                 .into(),
         }
+    } else if f.contains(EClassCastFlags::CASTCLASS_FVerseStringProperty) {
+        PropertyType::VerseString
     } else if f.contains(EClassCastFlags::CASTCLASS_FUtf8StrProperty) {
         PropertyType::Utf8Str
     } else if f.contains(EClassCastFlags::CASTCLASS_FAnsiStrProperty) {
@@ -1058,6 +1094,7 @@ pub async fn read_prop_type(ptr: &Ptr<ZProperty>) -> Result<Property> {
 
     let prop = ptr.cast::<ZProperty>();
     Ok(Property {
+        metadata: Default::default(),
         address: ptr.address().into(),
         name,
         offset: prop.offset_internal().read().await? as usize,
@@ -1290,6 +1327,10 @@ pub async fn read_prop(
         return Ok(None);
     } else if f.contains(EClassCastFlags::CASTCLASS_FOptionalProperty) {
         return Ok(None);
+    } else if f.contains(EClassCastFlags::CASTCLASS_FVerseStringProperty) {
+        // Schema is supported, but don't attempt to interpret the
+        // runtime Verse string representation as FString/FUtf8String.
+        return Ok(None);
     } else if f.contains(EClassCastFlags::CASTCLASS_FUtf8StrProperty) {
         PropertyValue::Utf8Str(ptr.cast::<FUtf8String>().read().await?)
     } else if f.contains(EClassCastFlags::CASTCLASS_FAnsiStrProperty) {
@@ -1308,6 +1349,7 @@ pub async fn read_object(obj: &Ptr<UObject>) -> Result<Object> {
     let class_name = class.path().await?;
 
     Ok(Object {
+        metadata: Default::default(),
         address: obj.address().into(),
         vtable: (obj.vtable().read().await? as u64).into(),
         object_flags: obj.object_flags().read().await?,
@@ -1378,6 +1420,7 @@ pub async fn read_enum(obj: &Ptr<UEnum>) -> Result<Enum> {
         None
     };
     Ok(Enum {
+        entry_metadata: Default::default(),
         object: read_object(&obj.cast()).await?,
         cpp_type: obj.cpp_type().read().await?,
         cpp_form: obj.cpp_form().read().await?,
