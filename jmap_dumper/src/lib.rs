@@ -21,9 +21,10 @@ use containers::{FName, FScriptMap, FScriptSet, FString};
 use futures_util::StreamExt;
 use jmap::{
     BytePropertyValue, Class, DelegateInfo, DelegateType, EClassCastFlags, EFunctionFlags,
-    EObjectFlags, EngineVersion, Enum, EnumPropertyValue, Function, ImplementedInterface, Jmap,
-    Metadata, Object, ObjectType, Package, Property, PropertyType, PropertyValue, ScriptStruct,
-    Struct,
+    EObjectFlags, EngineVersion, Enum, EnumPropertyValue, EPropertyFlags, Function,
+    ImplementedInterface, Jmap,
+    Address, Metadata, Object, ObjectType, Package, Property, PropertyType, PropertyValue,
+    ScriptStruct, Struct, ValuesWrapper,
 };
 use mem::{BlockCache, Ctx, MachoCoreMem, ProcessHandle, Ptr};
 use objects::FOptionalProperty;
@@ -769,6 +770,246 @@ async fn dump_one(
         .map(|object| (path, object)))
 }
 
+/// Ensure `FUNC_HasOutParms` is set on every function that has out parms.
+/// See `docs/func-has-out-parms.md`.
+///
+/// Source binaries do not always flag it even when a parameter carries
+/// `CPF_OutParm`, which makes flag-checking consumers warn and drop out-parm
+/// support. The flag is redundant given the parameters, so we only ever
+/// OR it in when it is missing and evidenced — never clear a source flag.
+/// Returns the number of functions whose flags were changed.
+pub fn normalize_function_out_parm_flags(objects: &mut BTreeMap<String, ObjectType>) -> usize {
+    fn has_out_parm(function: &Function) -> bool {
+        function.r#struct.properties.iter().any(|p| {
+            p.flags.contains(EPropertyFlags::CPF_Parm | EPropertyFlags::CPF_OutParm)
+                && !p.flags.contains(EPropertyFlags::CPF_ReturnParm)
+        })
+    }
+
+    let mut changed = 0;
+    for obj in objects.values_mut() {
+        let function = match obj {
+            ObjectType::Function(f) => Some(f),
+            ObjectType::Delegate(d) => Some(&mut d.function),
+            _ => None,
+        };
+        if let Some(function) = function {
+            if has_out_parm(function)
+                && !function
+                    .function_flags
+                    .contains(EFunctionFlags::FUNC_HasOutParms)
+            {
+                function
+                    .function_flags
+                    .insert(EFunctionFlags::FUNC_HasOutParms);
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+/// Issue #29: populate `PropertyType::Object.resolved_class`.
+///
+/// A property's declared type alone cannot express "declared `ASquad*` but in
+/// practice always holds an `APlayerSquad*`". We infer the resolved class from
+/// evidence already present in the dump: the property values of class default
+/// objects / archetypes. For each such object we pair every `ObjectProperty`
+/// value with its property definition (looked up through the owner's class
+/// hierarchy) and record the runtime class of the referenced object. The
+/// field is set only when *every* observed non-null value of a given property
+/// is one and the same derived class of the declared type — mixed evidence
+/// (some values of the declared or another class) leaves it unset.
+pub fn resolve_object_property_classes(objects: &mut BTreeMap<String, ObjectType>) -> usize {
+    fn is_derived_of(
+        objects: &BTreeMap<String, ObjectType>,
+        runtime_class: &str,
+        declared: &str,
+    ) -> bool {
+        let mut cur = Some(runtime_class);
+        // bounded: guards against cyclic super_struct chains in corrupt dumps
+        for _ in 0..256 {
+            let Some(cur_path) = cur else { return false };
+            if cur_path == declared {
+                return true;
+            }
+            cur = objects
+                .get(cur_path)
+                .and_then(|o| o.get_struct())
+                .and_then(|s| s.super_struct.as_deref());
+        }
+        false
+    }
+
+    fn find_property<'a>(
+        objects: &'a BTreeMap<String, ObjectType>,
+        mut class_path: &'a str,
+        name: &str,
+    ) -> Option<&'a Property> {
+        for _ in 0..256 {
+            let obj = objects.get(class_path)?;
+            let s = obj.get_struct()?;
+            if let Some(prop) = s.properties.iter().find(|p| p.name == name) {
+                return Some(prop);
+            }
+            class_path = s.super_struct.as_deref()?;
+        }
+        None
+    }
+
+    fn collect(
+        objects: &BTreeMap<String, ObjectType>,
+        prop: &Property,
+        value: &PropertyValue,
+        observed: &mut BTreeMap<Address, BTreeSet<String>>,
+        saw_declared: &mut BTreeSet<Address>,
+    ) {
+        match (&prop.r#type, value) {
+            (
+                PropertyType::Object {
+                    property_class,
+                    resolved_class: _,
+                },
+                PropertyValue::Object(Some(obj_path)),
+            ) => {
+                if let Some(target) = objects.get(obj_path) {
+                    let runtime_class = target.get_object().class.clone();
+                    if runtime_class != *property_class
+                        && is_derived_of(objects, &runtime_class, property_class)
+                    {
+                        observed.entry(prop.address).or_default().insert(runtime_class);
+                    } else if runtime_class == *property_class {
+                        // Holds the declared type at least once -> not consistently derived.
+                        saw_declared.insert(prop.address);
+                    }
+                    // Unrelated/impossible runtime classes are ignored.
+                }
+            }
+            (PropertyType::Array { inner }, PropertyValue::Array(values)) => {
+                for v in values {
+                    collect(objects, inner, v, observed, saw_declared);
+                }
+            }
+            (PropertyType::Struct { r#struct }, PropertyValue::Struct(values)) => {
+                if let Some(def) = objects.get(r#struct).and_then(|o| o.get_struct()) {
+                    for (name, v) in values {
+                        if let Some(field) = def.properties.iter().find(|p| &p.name == name) {
+                            collect(objects, field, v, observed, saw_declared);
+                        }
+                    }
+                }
+            }
+            (PropertyType::Map { key_prop, value_prop }, PropertyValue::Map(pairs)) => {
+                for (k, v) in pairs {
+                    collect(objects, key_prop, k, observed, saw_declared);
+                    collect(objects, value_prop, v, observed, saw_declared);
+                }
+            }
+            (PropertyType::Set { key_prop }, PropertyValue::Set(values)) => {
+                for v in values {
+                    collect(objects, key_prop, v, observed, saw_declared);
+                }
+            }
+            (PropertyType::Optional { inner }, PropertyValue::Optional(Some(v))) => {
+                collect(objects, inner, v, observed, saw_declared);
+            }
+            _ => {}
+        }
+    }
+
+    // Phase 1: gather evidence from default objects / archetypes.
+    let mut observed: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new();
+    let mut saw_declared: BTreeSet<Address> = BTreeSet::new();
+    for obj in objects.values() {
+        let base = obj.get_object();
+        if !base.object_flags.intersects(
+            EObjectFlags::RF_ClassDefaultObject | EObjectFlags::RF_ArchetypeObject,
+        ) {
+            continue;
+        }
+        // Live dumps carry parsed values; reloaded `.jmap` input carries raw
+        // JSON, which we parse on demand via the untagged representation.
+        let parsed;
+        let values: &OrderMap<String, PropertyValue> = match &base.property_values {
+            ValuesWrapper::Value(values) => values,
+            ValuesWrapper::Raw(raw) => {
+                match serde_json::from_value::<OrderMap<String, PropertyValue>>(raw.clone()) {
+                    Ok(values) => {
+                        parsed = values;
+                        &parsed
+                    }
+                    Err(_) => continue,
+                }
+            }
+        };
+        for (name, value) in values {
+            if let Some(prop) = find_property(objects, &base.class, name) {
+                collect(objects, prop, value, &mut observed, &mut saw_declared);
+            }
+        }
+    }
+
+    // Only a single, consistently-observed derived class qualifies.
+    let resolved: BTreeMap<Address, String> = observed
+        .into_iter()
+        .filter(|(addr, _)| !saw_declared.contains(addr))
+        .filter_map(|(addr, classes)| {
+            if classes.len() == 1 {
+                classes.into_iter().next()
+            } else {
+                None
+            }
+            .map(|class| (addr, class))
+        })
+        .collect();
+    if resolved.is_empty() {
+        return 0;
+    }
+
+    // Phase 2: apply to the property definitions.
+    fn apply(prop: &mut Property, resolved: &BTreeMap<Address, String>, applied: &mut usize) {
+        match &mut prop.r#type {
+            PropertyType::Object {
+                resolved_class, ..
+            } => {
+                if let Some(class) = resolved.get(&prop.address) {
+                    *resolved_class = Some(class.clone());
+                    *applied += 1;
+                }
+            }
+            PropertyType::Array { inner }
+            | PropertyType::Optional { inner } => apply(inner, resolved, applied),
+            PropertyType::Enum { container, .. } => apply(container, resolved, applied),
+            PropertyType::Map {
+                key_prop,
+                value_prop,
+            } => {
+                apply(key_prop, resolved, applied);
+                apply(value_prop, resolved, applied);
+            }
+            PropertyType::Set { key_prop } => apply(key_prop, resolved, applied),
+            _ => {}
+        }
+    }
+
+    let mut applied = 0;
+    for obj in objects.values_mut() {
+        let props: Option<&mut Vec<Property>> = match obj {
+            ObjectType::Class(o) => Some(&mut o.r#struct.properties),
+            ObjectType::ScriptStruct(o) => Some(&mut o.r#struct.properties),
+            ObjectType::Function(o) => Some(&mut o.r#struct.properties),
+            ObjectType::Delegate(o) => Some(&mut o.function.r#struct.properties),
+            _ => None,
+        };
+        if let Some(props) = props {
+            for prop in props {
+                apply(prop, &resolved, &mut applied);
+            }
+        }
+    }
+    applied
+}
+
 async fn dump_inner(mem: Ctx, source_name: &str, options: DumpOptions) -> Result<Jmap> {
     let uobjectarray = Ptr::<FUObjectArray>::new(mem.uobjectarray, mem.clone())?;
 
@@ -808,6 +1049,17 @@ async fn dump_inner(mem: Ctx, source_name: &str, options: DumpOptions) -> Result
                 ObjectType::Object(obj) => obj,
             }
             .children = children;
+        }
+    }
+
+    if !options.skip_objects {
+        let resolved = resolve_object_property_classes(&mut objects);
+        if resolved > 0 {
+            crate::info!("Resolved {resolved} ObjectProperty type(s) to a derived runtime class (Issue #29)");
+        }
+        let out_parms = normalize_function_out_parm_flags(&mut objects);
+        if out_parms > 0 {
+            crate::info!("Set FUNC_HasOutParms on {out_parms} function(s) with out parms");
         }
     }
 
@@ -1041,7 +1293,11 @@ pub async fn read_prop_type(ptr: &Ptr<ZProperty>) -> Result<Property> {
     } else if f.contains(EClassCastFlags::CASTCLASS_FObjectProperty) {
         let prop = ptr.cast::<ZObjectProperty>();
         let property_class = prop.property_class().read().await?.path().await?;
-        PropertyType::Object { property_class }
+        // Populated post-dump by resolve_object_property_classes (Issue #29).
+        PropertyType::Object {
+            property_class,
+            resolved_class: None,
+        }
     } else if f.contains(EClassCastFlags::CASTCLASS_FSoftClassProperty) {
         let prop = ptr.cast::<ZSoftClassProperty>();
         let property_class = prop

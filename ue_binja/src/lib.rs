@@ -230,8 +230,13 @@ impl<'ref_data> Ctx<'ref_data, '_, '_> {
             PropertyType::Int16 => CType::Int16,
             PropertyType::Int => CType::Int32,
             PropertyType::Int64 => CType::Int64,
-            PropertyType::Object { property_class } => {
-                let class = CType::UEClass(property_class);
+            PropertyType::Object {
+                property_class,
+                resolved_class,
+            } => {
+                // Prefer the runtime-resolved class when present (Issue #29).
+                let effective = resolved_class.as_deref().unwrap_or(property_class);
+                let class = CType::UEClass(effective);
                 CType::Ptr(self.store.insert(class))
             }
             PropertyType::Class {

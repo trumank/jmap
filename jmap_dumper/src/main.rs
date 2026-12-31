@@ -196,6 +196,7 @@ fn main() -> Result<()> {
         module: cli.module.clone(),
     };
 
+    let from_jmap = cli.jmap.is_some();
     let mut reflection_data: Jmap = if let Some(path) = cli.jmap {
         let filename = path.file_name().unwrap().to_str().unwrap();
         if filename.ends_with(".jmap.gz") {
@@ -216,6 +217,13 @@ fn main() -> Result<()> {
     } else {
         unreachable!();
     };
+
+    // Live dumps already ran this in dump_inner; apply it to re-emitted
+    // `.jmap` input too so older dumps gain resolved_class (Issue #29).
+    if from_jmap {
+        jmap_dumper::resolve_object_property_classes(&mut reflection_data.objects);
+        jmap_dumper::normalize_function_out_parm_flags(&mut reflection_data.objects);
+    }
 
     if cli.infer_bitmasks {
         jmap_dumper::infer_bitmasks(&mut reflection_data);
@@ -414,7 +422,8 @@ fn into_usmap_prop_inner(prop: &jmap::PropertyType) -> usmap::PropertyInner {
         PT::Int16 => PI::Int16,
         PT::Int => PI::Int,
         PT::Int64 => PI::Int64,
-        PT::Object { property_class: _ } => PI::Object,
+        // usmap has no resolved_class notion; the declared type is emitted.
+        PT::Object { .. } => PI::Object,
         PT::Class { .. } => PI::Object,
         PT::WeakObject { property_class: _ } => PI::WeakObject,
         PT::SoftObject { property_class: _ } => PI::SoftObject,
