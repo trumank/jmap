@@ -418,6 +418,8 @@ bitflags::bitflags! {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jmap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmask_inference: Option<BitmaskInferenceInfo>,
     pub metadata: Option<Metadata>,
     pub image_base_address: Address,
     pub objects: BTreeMap<String, ObjectType>,
@@ -426,8 +428,34 @@ pub struct Jmap {
     pub names: Option<BTreeMap<u32, String>>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BitmaskInferenceInfo {
+    pub method: String,
+    pub considered: usize,
+    pub applied: Vec<InferredBitmask>,
+    pub skipped: Vec<SkippedBitmask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferredBitmask {
+    pub property: String,
+    pub r#enum: String,
+    pub mode: String,
+    pub score: i32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkippedBitmask {
+    pub property: String,
+    pub reason: String,
+    pub candidates: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_metadata: Option<ReflectionMetadataInfo>,
     /// Name or URL of tool used create the reflection data dump
     pub tool: String,
     /// ISO 8601
@@ -438,6 +466,16 @@ pub struct Metadata {
     pub build_change_list: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReflectionMetadataInfo {
+    pub field_metadata_layout: bool,
+    pub package_metadata_layout: bool,
+    pub property_maps: usize,
+    pub object_maps: usize,
+    pub enum_entry_maps: usize,
+    pub read_errors: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineVersion {
     pub major: u16,
@@ -446,6 +484,8 @@ pub struct EngineVersion {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Object {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub address: Address,
     pub vtable: Address,
     pub object_flags: EObjectFlags,
@@ -499,8 +539,28 @@ pub struct Function {
     pub function_flags: EFunctionFlags,
     pub func: Address,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DelegateType {
+    #[default]
+    Single,
+    Multicast,
+}
+/// A `UDelegateFunction` (or `USparseDelegateFunction`), explicitly typed as
+/// distinct from a regular `UFunction` (Issue #28). The underlying function
+/// data is flattened like `Function` itself, so a delegate serializes with
+/// the same top-level fields as a `Function` plus `delegate_type` — its
+/// `function_flags` remain available at `function.function_flags`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegateInfo {
+    #[serde(flatten)]
+    pub function: Function,
+    #[serde(default)]
+    pub delegate_type: DelegateType,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Enum {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entry_metadata: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(flatten)]
     pub object: Object,
     pub cpp_type: String,
@@ -525,6 +585,7 @@ pub enum ObjectType {
     ScriptStruct(ScriptStruct),
     Class(Class),
     Function(Function),
+    Delegate(DelegateInfo),
 }
 impl ObjectType {
     pub fn get_object(&self) -> &Object {
@@ -535,6 +596,7 @@ impl ObjectType {
             ObjectType::ScriptStruct(obj) => &obj.r#struct.object,
             ObjectType::Class(obj) => &obj.r#struct.object,
             ObjectType::Function(obj) => &obj.r#struct.object,
+            ObjectType::Delegate(obj) => &obj.function.r#struct.object,
         }
     }
     pub fn get_struct(&self) -> Option<&Struct> {
@@ -545,6 +607,7 @@ impl ObjectType {
             ObjectType::ScriptStruct(obj) => Some(&obj.r#struct),
             ObjectType::Class(obj) => Some(&obj.r#struct),
             ObjectType::Function(obj) => Some(&obj.r#struct),
+            ObjectType::Delegate(obj) => Some(&obj.function.r#struct),
         }
     }
     pub fn get_enum(&self) -> Option<&Enum> {
@@ -555,6 +618,7 @@ impl ObjectType {
             ObjectType::ScriptStruct(_) => None,
             ObjectType::Class(_) => None,
             ObjectType::Function(_) => None,
+            ObjectType::Delegate(_) => None,
         }
     }
     pub fn get_class(&self) -> Option<&Class> {
@@ -565,6 +629,21 @@ impl ObjectType {
             ObjectType::ScriptStruct(_) => None,
             ObjectType::Class(obj) => Some(obj),
             ObjectType::Function(_) => None,
+            ObjectType::Delegate(_) => None,
+        }
+    }
+    /// The underlying `Function` for both `Function` and `Delegate` objects.
+    pub fn get_function(&self) -> Option<&Function> {
+        match self {
+            ObjectType::Function(obj) => Some(obj),
+            ObjectType::Delegate(obj) => Some(&obj.function),
+            _ => None,
+        }
+    }
+    pub fn get_delegate(&self) -> Option<&DelegateInfo> {
+        match self {
+            ObjectType::Delegate(obj) => Some(obj),
+            _ => None,
         }
     }
 }
@@ -578,6 +657,8 @@ pub struct ImplementedInterface {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Property {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub address: Address,
     pub name: String,
     pub offset: usize,
@@ -675,6 +756,8 @@ pub enum PropertyType {
     Utf8Str,
     #[serde(rename = "AnsiStrProperty")]
     AnsiStr,
+    #[serde(rename = "VerseStringProperty")]
+    VerseString,
 }
 mod map_as_pairs {
     use super::PropertyValue;
