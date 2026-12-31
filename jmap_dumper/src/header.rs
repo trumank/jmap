@@ -39,11 +39,11 @@ fn get_class_functions<'a>(
         .children
         .iter()
         .filter_map(|child_path| {
-            if let Some(ObjectType::Function(func)) = objects.get(child_path) {
-                Some((child_path, func))
-            } else {
-                None
-            }
+            // Delegate functions are functions too (Issue #28 retypes them).
+            objects
+                .get(child_path)
+                .and_then(|obj| obj.get_function())
+                .map(|func| (child_path, func))
         })
         .collect()
 }
@@ -88,8 +88,10 @@ fn property_type_name(objects: &Objects, prop: &Property) -> String {
         PropertyType::Int16 => "int16_t".into(),
         PropertyType::Int => "int32_t".into(),
         PropertyType::Int64 => "int64_t".into(),
-        PropertyType::Object { property_class } => {
-            format!("{}*", get_class_name(objects, property_class))
+        PropertyType::Object { .. } => {
+            // Prefer the runtime-resolved class when the dump resolved one
+            // (Issue #29); fall back to the declared type.
+            format!("{}*", get_class_name(objects, prop.r#type.effective_object_class().unwrap()))
         }
         PropertyType::Class { property_class, .. } => {
             format!("{}*", get_class_name(objects, property_class))
@@ -118,6 +120,7 @@ fn property_type_name(objects: &Objects, prop: &Property) -> String {
         }
         PropertyType::Utf8Str => "char*".into(),
         PropertyType::AnsiStr => "char*".into(),
+        PropertyType::VerseString => "Verse::FNativeString".into(),
     }
 }
 

@@ -143,6 +143,7 @@ fn obj_name(ref_data: &Jmap, path: &str) -> String {
             }
         }
         ObjectType::Function(_) => name.to_string(),
+        ObjectType::Delegate(_) => name.to_string(),
     }
 }
 
@@ -229,8 +230,13 @@ impl<'ref_data> Ctx<'ref_data, '_, '_> {
             PropertyType::Int16 => CType::Int16,
             PropertyType::Int => CType::Int32,
             PropertyType::Int64 => CType::Int64,
-            PropertyType::Object { property_class } => {
-                let class = CType::UEClass(property_class);
+            PropertyType::Object {
+                property_class,
+                resolved_class,
+            } => {
+                // Prefer the runtime-resolved class when present (Issue #29).
+                let effective = resolved_class.as_deref().unwrap_or(property_class);
+                let class = CType::UEClass(effective);
                 CType::Ptr(self.store.insert(class))
             }
             PropertyType::Class {
@@ -1093,26 +1099,22 @@ impl<'ref_data> Ctx<'ref_data, '_, '_> {
         let mut dep_graph = HashMap::new();
         // get dependencies of initial top level classes
         for (path, obj) in &self.ref_data.objects {
-            match obj {
-                ObjectType::Object(object) => {}
-                ObjectType::Package(package) => {}
-                ObjectType::Enum(_) => {}
-                ObjectType::ScriptStruct(script_struct) => {}
-                ObjectType::Class(class) => {}
-                ObjectType::Function(function) => {
+            // Delegate functions are retyped Functions (Issue #28); treat
+            // both alike, but delegate signature functions usually have no
+            // native implementation (func == 0), so skip those.
+            if let Some(function) = obj.get_function() {
+                if function.func.0 != 0 {
                     let addr = function.func.0 - og_base.0 + image_base;
 
-                    let Some(outer) = function.r#struct.object.outer.as_deref() else {
-                        continue;
-                    };
+                    if let Some(outer) = function.r#struct.object.outer.as_deref() {
+                        let outer_name = obj_name(self.ref_data, outer);
+                        let func_name = obj_name(self.ref_data, path);
+                        let func_name = format!("{outer_name}::exec{func_name}");
 
-                    let outer_name = obj_name(self.ref_data, outer);
-                    let func_name = obj_name(self.ref_data, path);
-                    let func_name = format!("{outer_name}::exec{func_name}");
+                        let sym = Symbol::builder(SymbolType::Function, &func_name, addr).create();
 
-                    let sym = Symbol::builder(SymbolType::Function, &func_name, addr).create();
-
-                    self.bv.define_user_symbol(&sym);
+                        self.bv.define_user_symbol(&sym);
+                    }
                 }
             }
             if filter(path, obj) && obj.get_class().is_some() {
