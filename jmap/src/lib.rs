@@ -729,7 +729,14 @@ pub enum PropertyType {
     #[serde(rename = "Int64Property")]
     Int64,
     #[serde(rename = "ObjectProperty")]
-    Object { property_class: String },
+    Object {
+        property_class: String,
+        /// Issue #29: runtime class actually observed holding this property's
+        /// values, when it consistently differs from (is a derived class of)
+        /// the declared `property_class`. Absent in dumps predating the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_class: Option<String>,
+    },
     #[serde(rename = "ClassProperty")]
     Class {
         property_class: String,
@@ -758,6 +765,19 @@ pub enum PropertyType {
     AnsiStr,
     #[serde(rename = "VerseStringProperty")]
     VerseString,
+}
+impl PropertyType {
+    /// For `Object` properties: the runtime-resolved class when present
+    /// (Issue #29), otherwise the declared `property_class`.
+    pub fn effective_object_class(&self) -> Option<&str> {
+        match self {
+            PropertyType::Object {
+                property_class,
+                resolved_class,
+            } => Some(resolved_class.as_deref().unwrap_or(property_class)),
+            _ => None,
+        }
+    }
 }
 mod map_as_pairs {
     use super::PropertyValue;

@@ -72,6 +72,8 @@ It also works offline with --jmap old.jmap --infer-bitmasks new.jmap. Explicit m
 
 Package metadata capture currently supports UE 4.20–5.5; newer layouts still support available FField maps.
 
+Functions with out parameters carry `FUNC_HasOutParms` in `function_flags` (normalized at dump time when a `CPF_OutParm` parameter evidences it). Consumer handling is opt-in; see [docs/func-has-out-parms.md](docs/func-has-out-parms.md).
+
 ## [usmap](usmap)
 Crate for reading/writing .usmap files (legacy binary format created by https://github.com/TheNaeem/UnrealMappingsDumper still used by many tools today).
 

@@ -88,8 +88,10 @@ fn property_type_name(objects: &Objects, prop: &Property) -> String {
         PropertyType::Int16 => "int16_t".into(),
         PropertyType::Int => "int32_t".into(),
         PropertyType::Int64 => "int64_t".into(),
-        PropertyType::Object { property_class } => {
-            format!("{}*", get_class_name(objects, property_class))
+        PropertyType::Object { .. } => {
+            // Prefer the runtime-resolved class when the dump resolved one
+            // (Issue #29); fall back to the declared type.
+            format!("{}*", get_class_name(objects, prop.r#type.effective_object_class().unwrap()))
         }
         PropertyType::Class { property_class, .. } => {
             format!("{}*", get_class_name(objects, property_class))
